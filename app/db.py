@@ -14,10 +14,22 @@ Tables
 ``trial_summary``
     The materialized summary: shared sample count and the Pearson coefficient
     per lag.  Analysis queries read only this table.
+``roll_segments``
+    The one-time registered roll split of a trial: ordered rolls with
+    half-open ``[start_minute, end_minute)`` UTC intervals; adjacent rolls
+    share one boundary.
+``roll_summary``
+    Materialized per-roll QC summary of the moisture series: total minutes,
+    measured/minute counts, measured sum and mean (NULL mean when no measured
+    minute).  Kept in sync with reading writes and adjusted by corrections.
+``roll_corrections``
+    Audit trail of cut corrections, including rejected attempts.
 
 The summary is rebuilt from ``sample_points`` inside the same transaction that
 writes raw readings, so readings and summary always become visible together and
-a failed write rolls everything back.
+a failed write rolls everything back.  Roll summaries are refreshed in that
+same transaction; a boundary correction updates the shared boundary and the
+two affected roll summaries atomically.
 """
 
 from __future__ import annotations
@@ -64,6 +76,65 @@ CREATE TABLE IF NOT EXISTS sample_points (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (trial_id, minute)
 );
+
+-- Roll splitting (分卷).  A session registers its continuous production once:
+-- an ordered list of rolls.  Roll i covers the half-open minute interval
+-- [start_minute, end_minute): the start boundary is included, the end
+-- boundary belongs to the next roll.  Adjacent rolls share one boundary
+-- (front.end_minute == back.start_minute).
+CREATE TABLE IF NOT EXISTS roll_segments (
+    trial_id      TEXT NOT NULL REFERENCES trials(trial_id) ON DELETE CASCADE,
+    roll_id       TEXT NOT NULL,
+    position      INTEGER NOT NULL,
+    start_minute  TEXT NOT NULL,
+    end_minute    TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (trial_id, roll_id),
+    UNIQUE (trial_id, position)
+);
+
+-- Materialized QC roll summary.  kept in the same transaction as the raw
+-- reading writes that feed it, and adjusted in place by boundary corrections.
+-- missing_minutes = total_minutes - measured_minutes, so both unrecorded
+-- minutes and explicitly marked-missing minutes count as missing.
+CREATE TABLE IF NOT EXISTS roll_summary (
+    trial_id         TEXT NOT NULL REFERENCES trials(trial_id) ON DELETE CASCADE,
+    roll_id          TEXT NOT NULL,
+    total_minutes    INTEGER NOT NULL CHECK (total_minutes >= 0),
+    measured_minutes INTEGER NOT NULL CHECK (measured_minutes >= 0),
+    missing_minutes  INTEGER NOT NULL CHECK (missing_minutes >= 0),
+    measured_sum     REAL NOT NULL DEFAULT 0,
+    mean_moisture    REAL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (trial_id, roll_id),
+    FOREIGN KEY (trial_id, roll_id)
+        REFERENCES roll_segments (trial_id, roll_id) ON DELETE CASCADE
+);
+
+-- Audit trail for cut corrections, including rejected attempts (those are
+-- written in a separate transaction after the failed apply is rolled back).
+CREATE TABLE IF NOT EXISTS roll_corrections (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    trial_id          TEXT NOT NULL REFERENCES trials(trial_id) ON DELETE CASCADE,
+    front_roll_id     TEXT NOT NULL,
+    back_roll_id      TEXT NOT NULL,
+    seen_at           TEXT NOT NULL,
+    new_at            TEXT NOT NULL,
+    old_boundary_at   TEXT,
+    transferred_start TEXT,
+    transferred_end   TEXT,
+    transfer_minutes  INTEGER,
+    direction         TEXT CHECK (direction IN
+                        ('front_to_back', 'back_to_front', 'noop')),
+    status            TEXT NOT NULL CHECK (status IN ('applied', 'rejected')),
+    reason            TEXT,
+    detail_json       TEXT,
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_roll_corrections_trial
+    ON roll_corrections (trial_id, id);
 """
 
 SERIES = ("steam_flow", "moisture")
@@ -248,3 +319,199 @@ class Store:
             "updated_at = ? WHERE trial_id = ?",
             (sample_count, json.dumps(correlations), now, trial_id),
         )
+
+    # -- roll split ------------------------------------------------------
+    def count_roll_segments(self, conn: sqlite3.Connection, trial_id: str) -> int:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) AS n FROM roll_segments WHERE trial_id = ?",
+                (trial_id,),
+            ).fetchone()["n"]
+        )
+
+    def insert_roll_segment(
+        self,
+        conn: sqlite3.Connection,
+        trial_id: str,
+        roll_id: str,
+        position: int,
+        start_minute: str,
+        end_minute: str,
+        now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO roll_segments "
+            "(trial_id, roll_id, position, start_minute, end_minute, "
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (trial_id, roll_id, position, start_minute, end_minute, now, now),
+        )
+
+    def fetch_roll_segments(
+        self, conn: sqlite3.Connection, trial_id: str
+    ) -> list[sqlite3.Row]:
+        """All segments of a trial in production order."""
+        return conn.execute(
+            "SELECT roll_id, position, start_minute, end_minute "
+            "FROM roll_segments WHERE trial_id = ? ORDER BY position",
+            (trial_id,),
+        ).fetchall()
+
+    def fetch_roll_segment(
+        self, conn: sqlite3.Connection, trial_id: str, roll_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT roll_id, position, start_minute, end_minute "
+            "FROM roll_segments WHERE trial_id = ? AND roll_id = ?",
+            (trial_id, roll_id),
+        ).fetchone()
+
+    def fetch_roll_summary(
+        self, conn: sqlite3.Connection, trial_id: str, roll_id: str
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT roll_id, total_minutes, measured_minutes, missing_minutes, "
+            "measured_sum, mean_moisture, updated_at "
+            "FROM roll_summary WHERE trial_id = ? AND roll_id = ?",
+            (trial_id, roll_id),
+        ).fetchone()
+
+    def upsert_roll_summary(
+        self,
+        conn: sqlite3.Connection,
+        trial_id: str,
+        roll_id: str,
+        total_minutes: int,
+        measured_minutes: int,
+        missing_minutes: int,
+        measured_sum: float,
+        mean_moisture: float | None,
+        now: str,
+    ) -> None:
+        conn.execute(
+            "INSERT INTO roll_summary "
+            "(trial_id, roll_id, total_minutes, measured_minutes, "
+            " missing_minutes, measured_sum, mean_moisture, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (trial_id, roll_id) DO UPDATE SET "
+            "total_minutes = excluded.total_minutes, "
+            "measured_minutes = excluded.measured_minutes, "
+            "missing_minutes = excluded.missing_minutes, "
+            "measured_sum = excluded.measured_sum, "
+            "mean_moisture = excluded.mean_moisture, "
+            "updated_at = excluded.updated_at",
+            (
+                trial_id,
+                roll_id,
+                total_minutes,
+                measured_minutes,
+                missing_minutes,
+                measured_sum,
+                mean_moisture,
+                now,
+            ),
+        )
+
+    def fetch_rolls_with_summary(
+        self, conn: sqlite3.Connection, trial_id: str
+    ) -> list[sqlite3.Row]:
+        """Segments joined to their materialized summaries, in order."""
+        return conn.execute(
+            "SELECT s.roll_id AS roll_id, s.position AS position, "
+            "       s.start_minute AS start_minute, s.end_minute AS end_minute, "
+            "       g.total_minutes AS total_minutes, "
+            "       g.measured_minutes AS measured_minutes, "
+            "       g.missing_minutes AS missing_minutes, "
+            "       g.measured_sum AS measured_sum, "
+            "       g.mean_moisture AS mean_moisture, "
+            "       g.updated_at AS updated_at "
+            "FROM roll_segments s "
+            "LEFT JOIN roll_summary g "
+            "  ON g.trial_id = s.trial_id AND g.roll_id = s.roll_id "
+            "WHERE s.trial_id = ? ORDER BY s.position",
+            (trial_id,),
+        ).fetchall()
+
+    def roll_moisture_stats(
+        self,
+        conn: sqlite3.Connection,
+        trial_id: str,
+        start_minute: str,
+        end_minute: str,
+    ) -> tuple[int, float]:
+        """Aggregate measured moisture over the half-open interval [start, end).
+
+        Only rows with ``missing = 0`` and a non-null value are measured;
+        minutes without a row and rows flagged missing contribute nothing and
+        are counted as missing by the caller via the interval length.
+        """
+        row = conn.execute(
+            "SELECT COUNT(*) AS measured, "
+            "       COALESCE(SUM(value), 0.0) AS measured_sum "
+            "FROM readings "
+            "WHERE trial_id = ? AND series = 'moisture' "
+            "  AND minute >= ? AND minute < ? "
+            "  AND missing = 0 AND value IS NOT NULL",
+            (trial_id, start_minute, end_minute),
+        ).fetchone()
+        return int(row["measured"]), float(row["measured_sum"])
+
+    def move_roll_boundary(
+        self,
+        conn: sqlite3.Connection,
+        trial_id: str,
+        front_roll_id: str,
+        back_roll_id: str,
+        new_boundary: str,
+        now: str,
+    ) -> None:
+        """Move the shared boundary: front's end and back's start together."""
+        conn.execute(
+            "UPDATE roll_segments SET end_minute = ?, updated_at = ? "
+            "WHERE trial_id = ? AND roll_id = ?",
+            (new_boundary, now, trial_id, front_roll_id),
+        )
+        conn.execute(
+            "UPDATE roll_segments SET start_minute = ?, updated_at = ? "
+            "WHERE trial_id = ? AND roll_id = ?",
+            (new_boundary, now, trial_id, back_roll_id),
+        )
+
+    def insert_correction(
+        self, conn: sqlite3.Connection, record: dict[str, object]
+    ) -> int:
+        cursor = conn.execute(
+            "INSERT INTO roll_corrections "
+            "(trial_id, front_roll_id, back_roll_id, seen_at, new_at, "
+            " old_boundary_at, transferred_start, transferred_end, "
+            " transfer_minutes, direction, status, reason, detail_json, "
+            " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record["trial_id"],
+                record["front_roll_id"],
+                record["back_roll_id"],
+                record["seen_at"],
+                record["new_at"],
+                record.get("old_boundary_at"),
+                record.get("transferred_start"),
+                record.get("transferred_end"),
+                record.get("transfer_minutes"),
+                record.get("direction"),
+                record["status"],
+                record.get("reason"),
+                record.get("detail_json"),
+                record["created_at"],
+            ),
+        )
+        return int(cursor.lastrowid)
+
+    def list_corrections(
+        self, conn: sqlite3.Connection, trial_id: str
+    ) -> list[sqlite3.Row]:
+        return conn.execute(
+            "SELECT id, trial_id, front_roll_id, back_roll_id, seen_at, new_at, "
+            "       old_boundary_at, transferred_start, transferred_end, "
+            "       transfer_minutes, direction, status, reason, detail_json, "
+            "       created_at "
+            "FROM roll_corrections WHERE trial_id = ? ORDER BY id",
+            (trial_id,),
+        ).fetchall()

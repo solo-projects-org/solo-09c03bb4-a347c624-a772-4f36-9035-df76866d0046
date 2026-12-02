@@ -21,8 +21,10 @@ minutes ``t..t+L``; a moisture reading only affects its own minute.  With
 ``L <= 30`` every raw minute those candidates need lies inside the one-hour
 neighbourhood, so no wider raw scan is required.  The derived ``sample_points``
 table is then refreshed for those candidates and the summary is recomputed from
-it.  All of this happens in one transaction: if anything fails, the previous
-readings and summary stay in force.
+it.  The per-roll QC summaries (``app.rolls``) are refreshed from the raw
+moisture series over each current roll interval in the same transaction.  All
+of this happens in one transaction: if anything fails, the previous readings,
+analysis summary and roll summaries stay in force.
 """
 
 from __future__ import annotations
@@ -34,17 +36,16 @@ from typing import Any, Iterable, Sequence
 
 from .analytics import summarize
 from .db import MOISTURE, SERIES, STEAM, Store
+from .errors import TrialExists, TrialNotFound
+from . import rolls
 
 MINUTE_FMT = "%Y-%m-%dT%H:%M:00+00:00"
 NEIGHBOURHOOD = timedelta(hours=1)
 
 
-class TrialNotFound(Exception):
-    pass
-
-
-class TrialExists(Exception):
-    pass
+# Re-exported for callers/tests that import them from ``service``.
+__all__ = ["TrialNotFound", "TrialExists", "Reading", "apply_readings",
+           "create_trial", "get_trial", "analyze", "format_minute"]
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,12 @@ def apply_readings(
         raw = _read_neighbourhood_raw(store, conn, trial_id, all_minutes)
         _rebuild_sample_points(store, conn, trial_id, raw, candidates, max_lag, now)
         summary = _recompute_summary(store, conn, trial_id, max_lag, now)
+        # Roll QC summaries move in the same transaction as the readings, so
+        # backfill / edit / mark-missing and the owning roll's summary always
+        # become visible together.  No split registered -> empty list.
+        roll_summaries = rolls.refresh_roll_summaries(
+            store, conn, trial_id, now
+        )
 
     return {
         "trial_id": trial_id,
@@ -232,6 +239,7 @@ def apply_readings(
             "steam_flow": len(steam_flow),
             "moisture": len(moisture),
         },
+        "rolls": roll_summaries,
         **summary,
     }
 

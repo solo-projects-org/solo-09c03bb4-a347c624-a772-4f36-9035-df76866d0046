@@ -10,9 +10,30 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import service
+from . import rolls, service
 from .db import Store
-from .service import Reading, TrialExists, TrialNotFound
+from .errors import (
+    CorrectionRejected,
+    RollNotFound,
+    RollSplitExists,
+    RollSplitNotFound,
+    TrialExists,
+    TrialNotFound,
+)
+from .service import Reading
+
+
+def align_utc_minute(value: datetime) -> datetime:
+    """Pydantic validator: naive datetimes are UTC; reject sub-minute times."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    value = value.astimezone(timezone.utc)
+    if value.second or value.microsecond:
+        raise ValueError("minute must be aligned to the minute")
+    return value
+
+
+ROLL_ID_PATTERN = r"^[A-Za-z0-9._-]+$"
 
 
 class TrialCreate(BaseModel):
@@ -76,6 +97,144 @@ class ReadingsIn(BaseModel):
         return self
 
 
+# ---------------------------------------------------------------------------
+# roll splitting (分卷)
+# ---------------------------------------------------------------------------
+
+
+class RollSpecIn(BaseModel):
+    """One roll and the UTC minute at which its interval starts (inclusive).
+
+    For every roll except the last, its end is the next roll's ``start_at``;
+    the last roll ends at the registration's ``end_at``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    roll_id: str = Field(min_length=1, max_length=128, pattern=ROLL_ID_PATTERN)
+    start_at: datetime
+
+    @field_validator("start_at")
+    @classmethod
+    def _aligned(cls, value: datetime) -> datetime:
+        return align_utc_minute(value)
+
+
+class RollSplitCreateIn(BaseModel):
+    """One-time registration of the continuous roll sequence of a session."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rolls: list[RollSpecIn] = Field(min_length=1, max_length=1000)
+    end_at: datetime
+
+    @field_validator("end_at")
+    @classmethod
+    def _aligned_end(cls, value: datetime) -> datetime:
+        return align_utc_minute(value)
+
+    @model_validator(mode="after")
+    def _ordered_and_unique(self) -> "RollSplitCreateIn":
+        ids = [roll.roll_id for roll in self.rolls]
+        if len(set(ids)) != len(ids):
+            raise ValueError("duplicate roll_id in rolls")
+        starts = [roll.start_at for roll in self.rolls]
+        for prev, nxt in zip(starts, starts[1:]):
+            if not prev < nxt:
+                raise ValueError("rolls[].start_at must be strictly increasing")
+        if not starts[-1] < self.end_at:
+            raise ValueError("end_at must be later than the last roll start_at")
+        return self
+
+
+class RollSummaryOut(BaseModel):
+    roll_id: str
+    position: int
+    start_at: str
+    end_at: str
+    total_minutes: int
+    measured_minutes: int
+    missing_minutes: int
+    mean_moisture: float | None
+    updated_at: str
+
+
+class RollSplitOut(BaseModel):
+    trial_id: str
+    created_at: str
+    rolls: list[RollSummaryOut]
+
+
+class RollListOut(BaseModel):
+    trial_id: str
+    rolls: list[RollSummaryOut]
+
+
+class CorrectionIn(BaseModel):
+    """Correct the shared cut between two adjacent rolls."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    front_roll_id: str = Field(min_length=1, max_length=128, pattern=ROLL_ID_PATTERN)
+    back_roll_id: str = Field(min_length=1, max_length=128, pattern=ROLL_ID_PATTERN)
+    seen_at: datetime = Field(description="the boundary time the operator saw")
+    new_at: datetime = Field(description="the corrected boundary time")
+
+    @field_validator("seen_at", "new_at")
+    @classmethod
+    def _aligned(cls, value: datetime) -> datetime:
+        return align_utc_minute(value)
+
+
+class TransferredOut(BaseModel):
+    start_at: str
+    end_at: str
+    minutes: int
+    measured_minutes: int
+    missing_minutes: int
+    measured_sum: float
+
+
+class CorrectionResultOut(BaseModel):
+    correction_id: int
+    trial_id: str
+    status: str
+    front_roll_id: str
+    back_roll_id: str
+    seen_at: str
+    old_boundary_at: str
+    new_at: str
+    direction: str
+    transferred: TransferredOut
+    front: RollSummaryOut
+    back: RollSummaryOut
+    rolls: list[RollSummaryOut]
+    updated_at: str
+
+
+class CorrectionRecordOut(BaseModel):
+    id: int
+    trial_id: str
+    front_roll_id: str
+    back_roll_id: str
+    seen_at: str
+    new_at: str
+    old_boundary_at: str | None
+    transferred_start: str | None
+    transferred_end: str | None
+    transfer_minutes: int | None
+    direction: str | None
+    status: str
+    reason: str | None
+    detail: dict | None
+    created_at: str
+
+
+class CorrectionsOut(BaseModel):
+    trial_id: str
+    corrections: list[CorrectionRecordOut]
+
+
 class Correlation(BaseModel):
     lag: int
     pearson: float | None
@@ -97,6 +256,7 @@ class TrialOut(BaseModel):
 
 class ReadingsOut(SummaryOut):
     applied: dict[str, int]
+    rolls: list[RollSummaryOut] = Field(default_factory=list)
 
 
 def get_store(request: Request) -> Store:
@@ -170,6 +330,121 @@ def create_app(store: Store | None = None) -> FastAPI:
             return service.analyze(store, trial_id)
         except TrialNotFound:
             raise HTTPException(status_code=404, detail=f"trial '{trial_id}' not found")
+
+    # -- roll splitting / QC summaries / cut correction ------------------
+
+    @app.post(
+        "/trials/{trial_id}/rolls",
+        response_model=RollSplitOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def register_roll_split(
+        trial_id: str, payload: RollSplitCreateIn, store: StoreDep
+    ) -> dict:
+        try:
+            return rolls.register_roll_split(
+                store,
+                trial_id,
+                [rolls.RollSpec(roll.roll_id, roll.start_at) for roll in payload.rolls],
+                payload.end_at,
+            )
+        except TrialNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"trial '{trial_id}' not found"
+            )
+        except RollSplitExists:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"roll split for trial '{trial_id}' is already registered; "
+                    "move a boundary with POST "
+                    f"/trials/{trial_id}/roll-corrections"
+                ),
+            )
+
+    @app.get("/trials/{trial_id}/rolls", response_model=RollListOut)
+    def list_rolls(trial_id: str, store: StoreDep) -> dict:
+        try:
+            return rolls.list_rolls(store, trial_id)
+        except TrialNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"trial '{trial_id}' not found"
+            )
+        except RollSplitNotFound:
+            raise HTTPException(
+                status_code=404,
+                detail=f"no roll split registered for trial '{trial_id}'",
+            )
+
+    @app.get(
+        "/trials/{trial_id}/rolls/{roll_id}", response_model=RollSummaryOut
+    )
+    def get_roll(trial_id: str, roll_id: str, store: StoreDep) -> dict:
+        try:
+            return rolls.get_roll(store, trial_id, roll_id)
+        except TrialNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"trial '{trial_id}' not found"
+            )
+        except RollSplitNotFound:
+            raise HTTPException(
+                status_code=404,
+                detail=f"no roll split registered for trial '{trial_id}'",
+            )
+        except RollNotFound:
+            raise HTTPException(
+                status_code=404,
+                detail=f"roll '{roll_id}' not found in trial '{trial_id}'",
+            )
+
+    @app.post(
+        "/trials/{trial_id}/roll-corrections",
+        response_model=CorrectionResultOut,
+        status_code=status.HTTP_200_OK,
+    )
+    def correct_roll_boundary(
+        trial_id: str, payload: CorrectionIn, store: StoreDep
+    ) -> dict:
+        try:
+            return rolls.correct_boundary(
+                store,
+                trial_id,
+                payload.front_roll_id,
+                payload.back_roll_id,
+                payload.seen_at,
+                payload.new_at,
+            )
+        except TrialNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"trial '{trial_id}' not found"
+            )
+        except RollSplitNotFound:
+            raise HTTPException(
+                status_code=404,
+                detail=f"no roll split registered for trial '{trial_id}'",
+            )
+        except RollNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except CorrectionRejected as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "reason": exc.reason,
+                    "message": exc.message,
+                    **exc.details,
+                },
+            )
+
+    @app.get(
+        "/trials/{trial_id}/roll-corrections", response_model=CorrectionsOut
+    )
+    def list_roll_corrections(trial_id: str, store: StoreDep) -> dict:
+        try:
+            return rolls.list_corrections(store, trial_id)
+        except TrialNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"trial '{trial_id}' not found"
+            )
 
     return app
 
